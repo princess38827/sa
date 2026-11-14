@@ -669,3 +669,4 @@ issue about `cargo audit` output.
 pull request, and the handful of places where a number in this repository is an
 assertion rather than decoration. [CHANGELOG.md](CHANGELOG.md) records what changed and
 what an upgrade requires.
+https://github.com/TrantorLabs/SoulAuth/actions/workflows/ci.yml/badge.svg
