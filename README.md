@@ -1,5 +1,53 @@
 # SoulAuth
 
+## Get started — local demo, source tests, production
+
+**Fastest local demo: Docker Compose** (Docker Engine + Compose plugin,
+OpenSSL and curl; no Rust or database installation needed on your machine).
+On a fresh checkout, from the directory containing `docker-compose.yml`:
+
+```bash
+cp .env.example .env
+sed -i "s/^JWT_SECRET=$/JWT_SECRET=$(openssl rand -hex 32)/" .env
+docker compose up -d --build
+curl --retry 20 --retry-delay 3 --retry-connrefused -fsS http://localhost:8080/health
+docker compose logs --no-color soulauth | grep 'Bootstrap token for this process'
+```
+
+Copy the **real one-time token** shown in that log; then follow
+[First administrator and login](#quick-start) to create your own account.
+The `7f3a…` token shown later is illustrative, not a valid token.
+`docker compose down` stops this demo while preserving its database;
+`docker compose down -v` **deletes** the local database volume.
+Never expose this development Compose setup to the public internet.
+
+**Build or validate from source:** Ubuntu 22.04/24.04, Bash, Rust/Cargo
+**1.95.0** (see `rust-toolchain.toml`), SurrealDB Server **3.2.4**
+(verified against the SurrealDB Rust SDK **3.3.5**), Python 3,
+OpenSSL and curl. Install Rust from [rustup.rs](https://rustup.rs/), then:
+
+```bash
+rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+rustc --version                   # must report 1.95.0
+cargo test --locked               # Rust tests
+```
+
+For database-backed behavior, install and verify SurrealDB **3.2.4** using
+[the official CLI installer](https://surrealdb.com/docs/explore/cli/install)
+and follow [standalone deployment](DEPLOYMENT.md) for schema import and
+bootstrap; `tests/integration.sh` and `tests/migration_walkthrough.sh`
+provide the live integration and migration checks. **Do not confuse unit
+tests with a complete live database validation.**
+
+**Production:** use [DEPLOYMENT.md](DEPLOYMENT.md), its
+[Chinese translation](DEPLOYMENT.zh-CN.md), and the
+[operations documentation](https://soulauth.trantorlabs.sg/). Production
+needs persistent signing/MFA/audit keys, a unique instance ID and secure
+database/TLS configuration. Keep the existing research architecture and
+API references below.
+
+---
+
 **Actor-native identity infrastructure for Human and AIActor subjects.**
 
 SoulAuth is open-source identity and authentication infrastructure built by
@@ -230,8 +278,8 @@ Everything from here on is operational: how to run it, what it exposes, how it i
 tested, and where it is still incomplete.
 
 ```text
-axum 0.6 · SurrealDB 3.0 · 72 paths / 85 operations · ~24k lines
-196 unit tests (no external dependencies) · 77 architecture invariants · 28 integration groups / 391 assertions
+axum 0.6 · SurrealDB 3.0 · 73 paths / 86 operations · ~24k lines
+204 unit tests (no external dependencies) · 77 architecture invariants · 28 integration groups / 409 assertions
 ```
 
 ---
@@ -309,11 +357,20 @@ Every endpoint returns the resource itself — there is no `{success, data, mess
 envelope. Actions that produce no resource answer `204 No Content`.
 
 ```
-GET /api/auth/me        →  200  {"id":"…","email":"…","is_admin":true}
+GET /api/auth/me        →  200  {"id":"…","email":"…","is_admin":true,"auth_session_ref":"session-id"}
 GET /api/rbac/roles     →  200  [{"name":"admin","permissions":[…]}, …]
 POST …/roles/assign     →  204  (no body)
 error                   →  4xx/5xx  {"error":"Invalid credentials"}
 ```
+
+`subject_key` on `/api/auth/me` is the current authenticable Actor's stable
+OIDC subject. `id` remains the account row identifier; they are different
+namespaces. Compare OIDC `sub` with `subject_key`, and `sid` with
+`auth_session_ref`. Neither field grants downstream permissions.
+
+`auth_session_ref` on `/api/auth/me` names the current authenticated bearer session.
+It is omitted for older tokens without a session ID and is not added to general
+account or login responses.
 
 The OIDC endpoints (`/.well-known/openid-configuration`, `/jwks`, `/token`,
 `/userinfo`, `/authorize`) return the shapes their specs mandate — including
@@ -323,13 +380,13 @@ OIDC client library.
 
 ## API surface
 
-85 operations over 72 paths. `contracts/openapi.yaml` is the authoritative list and
+86 operations over 73 paths. `contracts/openapi.yaml` is the authoritative list and
 `tests/conformance.rs::j4` holds it against the route table in both directions; this is
 the shape of it.
 
 | Prefix | Operations | Covers |
 |---|---:|---|
-| `/api/auth` | 21 | register, login, admin login, logout, logout-all, sessions, email verification and resend, password reset, first-password initialisation, MFA (5), OAuth entry and callback for two providers |
+| `/api/auth` | 22 | register, login, admin login, logout, logout-all, sessions, introspection of the presented token, email verification and resend, password reset, first-password initialisation, MFA (5), OAuth entry and callback for two providers |
 | `/api/rbac` | 17 | role and permission CRUD, assignment in both directions, self permission checks |
 | `/api/oidc` | 12 | discovery, JWKS, authorize, token, userinfo, logout, plus the client management API |
 | `/api/actors` | 10 | AI actor registration, credential add and revoke, challenge, authenticate, self-introspection, suspend / retire |
@@ -428,8 +485,8 @@ surprises people during incident response.
 Two layers with different jobs. Neither substitutes for the other.
 
 ```bash
-cargo test              # 196 unit tests, no external dependencies
-cargo build && ./tests/integration.sh   # 28 groups, 391 assertions
+cargo test              # 204 unit tests, no external dependencies
+cargo build && ./tests/integration.sh   # 28 groups, 409 assertions
 ```
 
 **Unit tests** cover pure logic and consistency invariants — permission names
@@ -589,11 +646,21 @@ governance and public reality be organised into infrastructure that actually run
 Cite the tag and the commit together, not the repository URL on its own — `main` moves,
 and a citation that resolves to "whatever is current" cannot be checked later.
 
-> SoulAuth v0.1.0, TRANTOR LABS, 2026. https://github.com/TrantorLabs/SoulAuth
+Two different things get cited, and they are pinned to different releases:
 
-[CITATION.cff](CITATION.cff) carries the same metadata in machine-readable form; GitHub
-turns it into BibTeX through the *Cite this repository* button. Each release records the
-commit it was built from and the checksum of its archive.
+- **The software you are using.** Cite the release you actually run. The current one is
+  **v0.4.1**; [CITATION.cff](CITATION.cff) always describes the current release, and
+  GitHub turns it into BibTeX through the *Cite this repository* button.
+
+  > SoulAuth v0.4.1, TRANTOR LABS, 2026. https://github.com/TrantorLabs/SoulAuth/tree/v0.4.1
+
+- **The evidence baseline of the SoulAuth paper (V1.0).** The paper's measurements and
+  claims were taken against **v0.1.0**, commit `aaad1abc52c8ab53c2a911f92e2698df95b0a17b`.
+  That reference is fixed: later releases do not change what the paper evaluated.
+
+  > SoulAuth v0.1.0, TRANTOR LABS, 2026. https://github.com/TrantorLabs/SoulAuth/tree/v0.1.0
+
+Each release records the commit it was built from and the checksum of its archive.
 
 ---
 

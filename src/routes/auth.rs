@@ -18,7 +18,7 @@ use crate::{
     models::user_activity::{ActivityCategory, ActivityStatus},
     models::{
         account_lockout::LockoutCheckResult,
-        authentication::{AuthenticationResult, CredentialKind},
+        authentication::{AuthenticationFact, AuthenticationMethod},
         mfa::{
             EnableTotpRequest, MfaMethod, MfaStatusResponse, TotpSetupResponse,
             UseBackupCodeRequest, VerifyTotpRequest,
@@ -45,7 +45,10 @@ use crate::{
         rbac::RBACService,
     },
     utils::{
-        jwt::{decode_mfa_challenge_token, AuthedUser},
+        jwt::{
+            decode_mfa_challenge_token, decode_token_claims, strip_bearer_scheme, AuthedSession,
+            AuthedUser, Claims,
+        },
         rate_limit_middleware::client_ip,
     },
     AppState,
@@ -97,21 +100,17 @@ pub struct DisableMfaRequest {
 /// 记「用什么证明的」而不只是「登录成功了」：同一个主体用口令登录、用备用恢复码
 /// 过 MFA、还是走外部 IdP，在安全上是三件不同的事。归因用身份根地址而不是 user
 /// 行 —— 账户实现可以变，身份根不变。
-fn authentication_details(auth: &AuthenticationResult) -> serde_json::Value {
+fn authentication_details(auth: &AuthenticationFact) -> serde_json::Value {
     let mut details = serde_json::Map::new();
-    details.insert(
-        "actor_identity_id".to_string(),
-        json!(auth.actor_identity_id),
-    );
     details.insert("actor_kind".to_string(), json!(auth.actor_kind.as_str()));
-    details.insert(
-        "credential_kind".to_string(),
-        json!(auth.credential_kind.as_str()),
-    );
-    // 没有标识时**不写这个键**，而不是写一个 null：口令凭证没有标识可言，
-    // 而数据库未必会把 null 存下来 —— 读回来少一个键，摘要就对不上了。
-    if let Some(label) = &auth.credential_label {
-        details.insert("credential_label".to_string(), json!(label));
+    // 方法是集合：`password + totp` 记成两项，不是「一次 totp 登录」。
+    details.insert("methods".to_string(), json!(auth.method_names()));
+    details.insert("authenticated_at".to_string(), json!(auth.authenticated_at));
+    // 空集合时**不写这个键**：外部联合没有本地凭证，而数据库未必把空数组存成
+    // 空数组 —— 读回来少一个键，摘要就对不上了。归因主体不进 details：它走
+    // `with_actor`，是外键，不是自由文本。
+    if !auth.credential_refs.is_empty() {
+        details.insert("credential_refs".to_string(), json!(auth.credential_refs));
     }
     serde_json::Value::Object(details)
 }
@@ -228,6 +227,7 @@ pub fn router() -> Router {
         .route("/verify-email/:token", get(verify_email))
         .route("/resend-verification", post(resend_verification))
         .route("/me", get(get_current_user))
+        .route("/introspect", get(introspect))
         .route("/initialize-password", post(initialize_password))
         .route("/request-password-reset", post(request_password_reset))
         .route("/reset-password", post(reset_password))
@@ -454,7 +454,9 @@ async fn perform_login(
                     ctx.ip_address.clone(),
                     ctx.user_agent.clone(),
                 )
-                .with_user(issued.response.user.id.clone())
+                // 归因在事实成立时冻结：直接用已认证的身份根，不在异步写入时
+                // 再经 user.subject_id 重新推导。
+                .with_actor(issued.authentication.actor_identity_id.clone())
                 .with_details(authentication_details(&issued.authentication)),
             );
             (
@@ -565,6 +567,7 @@ async fn resend_verification(
 async fn get_current_user(
     Extension(db): Extension<Arc<Database>>,
     user: AuthedUser,
+    headers: HeaderMap,
 ) -> Result<Json<UserResponse>> {
     // `From<User>` 拿不到角色表，只能把 is_admin 填成 false。前端靠这个字段决定
     // 要不要露出管理后台入口，所以这里必须真查一次 RBAC，否则管理员看到的
@@ -591,10 +594,118 @@ async fn get_current_user(
         Err(_) => false,
     };
 
+    // AuthedUser has already verified this bearer (or its bounded cache entry)
+    // and passed the Actor gate. Decode signed claims without another session
+    // query so /me preserves the existing cache behavior.
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(strip_bearer_scheme)
+        .ok_or(AuthError::InvalidToken)?;
+    let claims = decode_token_claims(token.trim())?;
+    let actor_key = user
+        .0
+        .subject_id
+        .as_ref()
+        .map(crate::utils::record_id::record_id_key_to_string)
+        .ok_or(AuthError::InvalidToken)?;
+    let subject = crate::services::identity::IdentityService::new(db.clone())
+        .authenticable_actor_of_user(&user_id)
+        .await?;
     let mut response = UserResponse::of(user.0, has_password);
+    response.subject_key = Some(subject.subject_key().to_owned());
     response.is_admin = fill_is_admin(&db, &user_id).await;
 
-    Ok(Json(response))
+    Ok(Json(bind_authenticated_session(
+        response, &claims, &actor_key,
+    )?))
+}
+
+/// The bearer has already passed signature, expiry, session and Actor gates.
+/// Only expose its session reference when it names this account's identity root.
+fn bind_authenticated_session(
+    mut user: UserResponse,
+    claims: &Claims,
+    actor_key: &str,
+) -> Result<UserResponse> {
+    if crate::utils::record_id::normalize_actor_id(&claims.sub)
+        != crate::utils::record_id::normalize_actor_id(actor_key)
+    {
+        return Err(AuthError::InvalidToken);
+    }
+    user.auth_session_ref = claims.session_id.clone().filter(|id| !id.is_empty());
+    Ok(user)
+}
+
+/// `/api/auth/introspect` 的响应：出示令牌的那个会话所建立的**认证事实**，
+/// 以及该会话的投影。
+///
+/// 事实部分与 `login_success` 审计事件的 `details` 是同一形状、同一键名
+/// （`authentication_details` 写审计，这里交给依赖方）——这样依赖方拿到的
+/// 与审计里记的是同一个对象，不是两套各自演进的描述。
+#[derive(Debug, Serialize)]
+pub struct IntrospectionResponse {
+    pub authentication: AuthenticationFactView,
+    pub session: SessionView,
+}
+
+/// 认证事实的对外形状。方法与凭证引用取自会话行；令牌不在其中 —— 事实不拥有令牌。
+#[derive(Debug, Serialize)]
+pub struct AuthenticationFactView {
+    /// `actor_identity:xxx`。
+    pub actor_identity_id: String,
+    /// `human` | `ai_actor`。
+    pub actor_kind: String,
+    /// 认证时成立的全部方法，按顺序；MFA 登录是 `["password", "totp"]`。
+    pub methods: Vec<String>,
+    /// 这次认证发生的时刻（Unix 秒）。
+    pub authenticated_at: Option<i64>,
+    /// 支撑认证的本地凭证的稳定引用；外部联合与邮件链接为空数组。
+    pub credential_refs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionView {
+    pub id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// 自省：这枚令牌是谁、怎样认证的。人类会话与 AIActor 会话都能问，各走各的闸门。
+///
+/// 这是**持有者对自己**的自省，不是 RFC 7662 那种由资源服务器代查任意令牌的
+/// introspection：只描述随请求出示的那一枚，且不返回令牌本身。
+async fn introspect(session: AuthedSession) -> Result<Json<IntrospectionResponse>> {
+    let AuthedSession { actor, session } = session;
+    let actor_identity_id = actor
+        .id
+        .as_ref()
+        .map(|t| {
+            format!(
+                "actor_identity:{}",
+                crate::utils::record_id::record_id_key_to_string(t)
+            )
+        })
+        .ok_or_else(|| AuthError::DatabaseError("actor_identity 没有 id".into()))?;
+    let session_id = session
+        .id
+        .as_ref()
+        .map(crate::utils::record_id::record_id_key_to_string)
+        .ok_or_else(|| AuthError::DatabaseError("session 没有 id".into()))?;
+    Ok(Json(IntrospectionResponse {
+        authentication: AuthenticationFactView {
+            actor_identity_id,
+            actor_kind: actor.actor_kind,
+            methods: session.method_names(),
+            authenticated_at: session.authenticated_at,
+            credential_refs: session.credential_ref_list(),
+        },
+        session: SessionView {
+            id: session_id,
+            created_at: session.created_at,
+            expires_at: session.expires_at,
+        },
+    }))
 }
 
 /// 查一次 RBAC，回答「这个账号是不是管理员」。
@@ -694,7 +805,7 @@ async fn mfa_login_verify(
 
     // 记下验的是哪一类第二因子。用掉一枚备用恢复码与验一次 TOTP 在安全上不是
     // 一回事 —— 前者一次性，而且通常意味着用户丢了验证器 —— 审计要分得开。
-    let mut second_factor = CredentialKind::Totp;
+    let mut second_factor = AuthenticationMethod::Totp;
     let verification = match (request.totp_code, request.backup_code) {
         (Some(totp_code), _) => {
             auth_service
@@ -703,7 +814,7 @@ async fn mfa_login_verify(
                 .await
         }
         (None, Some(backup_code)) => {
-            second_factor = CredentialKind::BackupCode;
+            second_factor = AuthenticationMethod::BackupCode;
             auth_service
                 .mfa()
                 .use_backup_code(&challenge.user_id, UseBackupCodeRequest { backup_code })
@@ -767,7 +878,7 @@ async fn mfa_login_verify(
             ctx.ip_address.clone(),
             ctx.user_agent.clone(),
         )
-        .with_user(challenge.user_id.clone())
+        .with_actor(issued.authentication.actor_identity_id.clone())
         .with_details(merge_details(
             json!({ "mfa": true }),
             authentication_details(&issued.authentication),
@@ -1037,7 +1148,7 @@ async fn google_callback(
             ctx.ip_address.clone(),
             ctx.user_agent.clone(),
         )
-        .with_user(issued.response.user.id.clone())
+        .with_actor(issued.authentication.actor_identity_id.clone())
         .with_details(merge_details(
             json!({ "provider": "google" }),
             authentication_details(&issued.authentication),
@@ -1074,7 +1185,7 @@ async fn github_callback(
             ctx.ip_address.clone(),
             ctx.user_agent.clone(),
         )
-        .with_user(issued.response.user.id.clone())
+        .with_actor(issued.authentication.actor_identity_id.clone())
         .with_details(merge_details(
             json!({ "provider": "github" }),
             authentication_details(&issued.authentication),
@@ -1196,10 +1307,64 @@ fn build_oauth_redirect(
 
 #[cfg(test)]
 mod tests {
-    use super::{verify_callback_state, LoginResponse, MfaLoginVerifyRequest};
+    use super::{
+        bind_authenticated_session, verify_callback_state, LoginResponse, MfaLoginVerifyRequest,
+    };
     use crate::models::mfa::MfaMethod;
     use crate::routes::oidc::{create_oauth_state_token, OAUTH_STATE_COOKIE};
+    use crate::utils::jwt::Claims;
     use axum::http::{header, HeaderMap, HeaderValue};
+
+    fn test_user_response() -> crate::models::user::UserResponse {
+        serde_json::from_value(serde_json::json!({
+            "id": "human-1", "email": "test@example.invalid", "username": "test",
+            "is_admin": false, "verified": true, "membership_level": "basic",
+            "membership_expiry": null, "created_at": "2026-11-20T00:00:00Z",
+            "has_password": true, "account_status": "Active", "last_login_at": null
+        }))
+        .unwrap()
+    }
+
+    fn test_claims(session_id: Option<&str>) -> Claims {
+        Claims {
+            sub: "actor-1".into(),
+            exp: 2_000_000_000,
+            iat: 1_900_000_000,
+            session_id: session_id.map(str::to_owned),
+            subject_type: None,
+        }
+    }
+
+    #[test]
+    fn me_exposes_only_the_verified_actors_actual_session() {
+        let first = bind_authenticated_session(
+            test_user_response(),
+            &test_claims(Some("session-1")),
+            "actor-1",
+        )
+        .unwrap();
+        let second = bind_authenticated_session(
+            test_user_response(),
+            &test_claims(Some("session-2")),
+            "actor-1",
+        )
+        .unwrap();
+        assert_eq!(first.auth_session_ref.as_deref(), Some("session-1"));
+        assert_eq!(second.auth_session_ref.as_deref(), Some("session-2"));
+        assert!(bind_authenticated_session(
+            test_user_response(),
+            &test_claims(Some("session-1")),
+            "other-actor"
+        )
+        .is_err());
+        let legacy =
+            bind_authenticated_session(test_user_response(), &test_claims(None), "actor-1")
+                .unwrap();
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("auth_session_ref")
+            .is_none());
+    }
 
     fn test_config(secret: &str) -> crate::config::Config {
         let mut config = crate::config::Config::test_default();
@@ -1214,6 +1379,32 @@ mod tests {
             HeaderValue::from_str(&format!("{OAUTH_STATE_COOKIE}={nonce}")).unwrap(),
         );
         headers
+    }
+
+    /// 依赖方从 `/api/auth/introspect` 拿到的事实，键名必须与审计里记的一致：
+    /// 审计 `details` 的每一个键都在自省响应里，且是同一个值。
+    #[test]
+    fn introspection_view_carries_every_audit_detail_key() {
+        use crate::models::authentication::{AuthenticationFact, AuthenticationMethod};
+        let fact = AuthenticationFact::human(
+            "actor_identity:a1".into(),
+            vec![AuthenticationMethod::Password, AuthenticationMethod::Totp],
+            vec!["credential:c1".into()],
+            1_700_000_000,
+        );
+        let audit = super::authentication_details(&fact);
+        let view = serde_json::to_value(super::AuthenticationFactView {
+            actor_identity_id: fact.actor_identity_id.clone(),
+            actor_kind: fact.actor_kind.as_str().to_string(),
+            methods: fact.method_names().into_iter().map(String::from).collect(),
+            authenticated_at: Some(fact.authenticated_at),
+            credential_refs: fact.credential_refs.clone(),
+        })
+        .unwrap();
+        for (key, value) in audit.as_object().unwrap() {
+            assert_eq!(view.get(key), Some(value), "key {key}");
+        }
+        assert_eq!(view["actor_identity_id"], "actor_identity:a1");
     }
 
     #[test]

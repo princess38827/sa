@@ -802,6 +802,9 @@ login_token() {   # $1=邮箱 $2=密码 → 打印 access_token（拿不到则�
 TOK_A="$(login_token admin@test.local "CorrectHorse42!")"
 [ -n "$TOK_A" ] && ok "登录拿到令牌" || bad "登录拿到令牌" "$(body)"
 eq 200 "$(req GET /api/auth/me -H "Authorization: Bearer ${TOK_A}")" "令牌可用"
+AUTH_SESSION_A="$(jget auth_session_ref)"
+[ -n "$AUTH_SESSION_A" ] && ok "/me 披露真实认证会话来源" || bad "/me 披露真实认证会话来源"
+eq "$(claim "$TOK_A" session_id)" "$AUTH_SESSION_A" "/me 会话来源等于原签发会话"
 eq 200 "$(req GET /api/auth/sessions -H "Authorization: Bearer ${TOK_A}")" "可列出自己的会话"
 eq 401 "$(req GET /api/auth/sessions)" "无令牌列会话 → 401"
 
@@ -813,6 +816,15 @@ TOK_B="$(login_token admin@test.local "CorrectHorse42!")"
 TOK_C="$(login_token admin@test.local "CorrectHorse42!")"
 [ -n "$TOK_B" ] && [ -n "$TOK_C" ] && [ "$TOK_B" != "$TOK_C" ] &&
     ok "两次登录得到两个不同令牌" || bad "两次登录得到两个不同令牌" "B=${TOK_B:0:12} C=${TOK_C:0:12}"
+
+req GET /api/auth/me -H "Authorization: Bearer ${TOK_B}" > /dev/null
+AUTH_SESSION_B="$(jget auth_session_ref)"
+eq "$(claim "$TOK_B" session_id)" "$AUTH_SESSION_B" "同账户会话 B 保留原来源"
+req GET /api/auth/me -H "Authorization: Bearer ${TOK_C}" > /dev/null
+AUTH_SESSION_C="$(jget auth_session_ref)"
+eq "$(claim "$TOK_C" session_id)" "$AUTH_SESSION_C" "同账户会话 C 保留原来源"
+[ -n "$AUTH_SESSION_B" ] && [ -n "$AUTH_SESSION_C" ] && [ "$AUTH_SESSION_B" != "$AUTH_SESSION_C" ] &&
+    ok "同账户两次真实登录不合并会话来源" || bad "同账户两次真实登录不合并会话来源"
 
 eq 200 "$(req POST /api/auth/logout-all -H "Authorization: Bearer ${TOK_B}")" "全端登出返回成功"
 eq 401 "$(req GET /api/auth/me -H "Authorization: Bearer ${TOK_B}")" "发起方令牌失效"
@@ -877,6 +889,30 @@ CODE_NOW="$(python3 "$ROOT/tests/totp.py" "$SECRET" 0)"
 req POST /api/auth/mfa/login-verify -H 'Content-Type: application/json' \
     -d "{\"temp_token\":\"${TEMP}\",\"totp_code\":\"${CODE_NOW}\"}" > /dev/null
 [ -n "$(jget token)" ] && ok "真实验证码完成 MFA 登录" || bad "真实验证码完成 MFA 登录" "$(body)"
+
+# 认证事实必须保留完整方法集合：password + totp 是两个方法，不是「一次 totp 登录」。
+# 只记第二因子会把两因子登录记成一因子 —— 任何按方法集合做判断的策略都会因此出错。
+sleep 1   # 审计异步落库
+# `SELECT VALUE x … ORDER BY y` 在 SurrealDB 3.x 是解析错误（排序键必须出现在投影里），
+# 而 sql 助手会把解析错误吞成空串 —— 所以把 timestamp 一起投影出来，再取 methods。
+MFA_METHODS="$(sql "SELECT details.methods AS methods, timestamp FROM user_activity WHERE action = 'login_success' AND details.mfa = true ORDER BY timestamp DESC LIMIT 1" | python3 -c "
+import json,sys
+try: print(','.join(json.load(sys.stdin)[0]['methods']))
+except Exception: print('')")"
+eq "password,totp" "$MFA_METHODS" "MFA 登录的审计事实记下了完整方法集合 [password, totp]"
+
+# 自省端点交给依赖方的必须是同一份事实：方法集合完整、凭证引用是稳定 id、令牌不回传。
+MFA_SESSION_TOK="$(jget token)"
+eq 200 "$(req GET /api/auth/introspect -H "Authorization: Bearer ${MFA_SESSION_TOK}")" \
+    "人类会话可以自省 /api/auth/introspect"
+eq "password,totp" "$(python3 -c "import json;d=json.load(open('$WORK/body'));print(','.join(d['authentication']['methods']))" 2>/dev/null)" \
+    "自省返回的方法集合是 [password, totp]，与审计一致"
+eq "human" "$(python3 -c "import json;print(json.load(open('$WORK/body'))['authentication']['actor_kind'])" 2>/dev/null)" \
+    "自省返回 actor_kind = human"
+INTRO_REF="$(python3 -c "import json;print(json.load(open('$WORK/body'))['authentication']['credential_refs'][0])" 2>/dev/null)"
+case "$INTRO_REF" in credential:*) ok "自省返回的凭证引用是稳定 id（credential:…）" ;; *) bad "自省返回的凭证引用是稳定 id（credential:…）" "实际: ${INTRO_REF:-（空）}" ;; esac
+! grep -q "$MFA_SESSION_TOK" "$WORK/body" && ok "自省响应不回传令牌本身" || bad "自省响应不回传令牌本身"
+eq 401 "$(req GET /api/auth/introspect)" "没有令牌不能自省"
 
 # 重放：同一个码不得再用一次（last_totp_step 水位线）
 req POST /api/auth/login -H 'Content-Type: application/json' \
@@ -2232,6 +2268,9 @@ WITHOUT_PROV="$(sql_count "SELECT count() FROM session WHERE user_id = ${GATE_AC
 [ "${WITH_PROV:-0}" -ge 1 ] && [ "${WITHOUT_PROV:-0}" -eq 0 ] \
     && ok "会话记下了认证来源与认证时刻（${WITH_PROV} 个会话，0 个缺字段）" \
     || bad "会话记下了认证来源与认证时刻" "带来源 ${WITH_PROV}，缺字段 ${WITHOUT_PROV}"
+# 口令登录建立的会话要指向那把口令凭证的稳定引用（credential:…），不是 label。
+eq "$WITH_PROV" "$(sql_count "SELECT count() FROM session WHERE user_id = ${GATE_ACTOR} AND credential_kind = 'password' AND string::starts_with(credential_ref, 'credential:') GROUP ALL")" \
+    "口令会话的 credential_ref 指向 credential 表的稳定记录"
 
 # ── 数据库级不变量：非法枚举值必须被拒 ───────────────────────────
 BAD_STATUS="$(sql "UPDATE ${GATE_ACTOR} SET status = 'not-a-status'" 2>&1)"
@@ -2408,6 +2447,18 @@ eq 401 "$(req POST /api/actors/authenticate -H 'Content-Type: application/json' 
 eq 200 "$(req GET /api/actors/me -H "Authorization: Bearer ${AGENT_TOK}")" \
     "Agent 可以自省 /api/actors/me"
 
+# 同一枚 Agent 令牌在 /api/auth/introspect 拿到的是认证事实：ed25519_key + 建立会话的那把钥匙。
+eq 200 "$(req GET /api/auth/introspect -H "Authorization: Bearer ${AGENT_TOK}")" \
+    "Agent 令牌可以自省 /api/auth/introspect"
+eq "ai_actor" "$(python3 -c "import json;print(json.load(open('$WORK/body'))['authentication']['actor_kind'])" 2>/dev/null)" \
+    "自省返回 actor_kind = ai_actor"
+eq "ed25519_key" "$(python3 -c "import json;print(','.join(json.load(open('$WORK/body'))['authentication']['methods']))" 2>/dev/null)" \
+    "自省返回的方法集合是 [ed25519_key]"
+AGENT_INTRO_REF="$(python3 -c "import json;print(json.load(open('$WORK/body'))['authentication']['credential_refs'][0])" 2>/dev/null)"
+case "$AGENT_INTRO_REF" in ai_actor_credential:*) ok "自省返回建立会话的那把钥匙的稳定引用" ;; *) bad "自省返回建立会话的那把钥匙的稳定引用" "实际: ${AGENT_INTRO_REF:-（空）}" ;; esac
+eq "$AGENT_ID" "$(python3 -c "import json;print(json.load(open('$WORK/body'))['authentication']['actor_identity_id'])" 2>/dev/null)" \
+    "自省返回的主体就是认证的那个 actor_identity"
+
 # 整组里最要紧的一条：Agent 令牌不得在人类端点上通过。
 eq 403 "$(req GET /api/auth/me -H "Authorization: Bearer ${AGENT_TOK}")" \
     "Agent 令牌在人类端点上被明确拒绝"
@@ -2446,7 +2497,12 @@ eq 1 "$(sql_count "SELECT count() FROM ai_actor_credential WHERE status = 'revok
 # `type::string()` 对需要转义的 key（UUID 这类带连字符的）会包一层反引号：
 # `actor_identity:\`550e…\``。老正则只认字母数字，于是对 UUID 型 id 一律取空 ——
 # 这正是这条断言曾经「某一轮静默没执行」的原因。这里把反引号一起吃掉再剥掉。
-HUMAN_ACTOR="$(sql "SELECT VALUE type::string(id) FROM actor_identity WHERE actor_kind = 'human' AND status = 'active' LIMIT 1" | python3 -c "
+#
+# 这里**不能**写 LIMIT 1：SurrealDB 3.0 的规划器会把 LIMIT 压进 actor_kind_idx 的
+# IndexScan 里、排在 `status = 'active'` 过滤之前 —— 只扫到一个人类，恰好是
+# 前面组里退休/停用的那个，过滤掉之后就是空。结果取决于 id 的排序，于是时有时无。
+# 全部取回再在这边挑第一个，规划器就没有可以下推的东西。
+HUMAN_ACTOR="$(sql "SELECT VALUE type::string(id) FROM actor_identity WHERE actor_kind = 'human' AND status = 'active'" | python3 -c "
 import json,sys
 try:
     v=json.load(sys.stdin)[0]
@@ -2528,7 +2584,7 @@ printf '\n%s\n' "─────────────────────
 #
 # 所以把它写下来。加断言时把这个数一起改大，这跟文档站那份读数是同一条纪律：
 # 数字要么是跑出来的，要么就不该出现。
-MIN_PASS=391
+MIN_PASS=409
 if [ "$PASS" -lt "$MIN_PASS" ]; then
     printf '%s  通过 %d 项，少于下界 %d —— 有断言被静默跳过了\n' \
         "$(c_red 覆盖不足)" "$PASS" "$MIN_PASS"

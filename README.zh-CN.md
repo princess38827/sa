@@ -1,5 +1,54 @@
 # SoulAuth
 
+## 快速体验｜本地 Docker、源码测试与生产部署
+
+**最快的本地体验方式是 Docker Compose**：宿主机只需 Docker Engine、
+Compose 插件、OpenSSL 和 curl，无须手动安装 Rust 或数据库。
+在包含 `docker-compose.yml` 的新检出仓库根目录运行：
+
+```bash
+cp .env.example .env
+sed -i "s/^JWT_SECRET=$/JWT_SECRET=$(openssl rand -hex 32)/" .env
+docker compose up -d --build
+curl --retry 20 --retry-delay 3 --retry-connrefused -fsS http://localhost:8080/health
+docker compose logs --no-color soulauth | grep 'Bootstrap token for this process'
+```
+
+从日志复制**真实的一次性初始化令牌**，然后按照
+[建立管理员并登录](#快速开始)的步骤操作。
+下面示意的 `7f3a…` 并不是真实令牌。
+`docker compose down` 仅停止服务并保留数据库；
+`docker compose down -v` 会**删除**本地数据库卷。
+这套开发默认设置不可直接暴露到公网。
+
+**源码构建与测试环境：** Ubuntu 22.04/24.04、Bash、
+Rust/Cargo **1.95.0**（见 `rust-toolchain.toml`）、
+SurrealDB Server **3.2.4**（已与 Rust SDK **3.3.5** 验证兼容）、
+Python 3、OpenSSL 和 curl。
+按 [rustup 官方说明](https://rustup.rs/)安装 Rust 后执行：
+
+```bash
+rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+rustc --version                   # 应为 1.95.0
+cargo test --locked               # Rust 测试
+```
+
+真实数据库集成验证还需要按
+[SurrealDB 官方 CLI 安装说明](https://surrealdb.com/docs/explore/cli/install)
+安装并核实 **3.2.4**，再参考
+[生产/独立部署指南](DEPLOYMENT.zh-CN.md)完成数据库导入与首次初始化。
+`tests/integration.sh`、`tests/migration_walkthrough.sh`
+覆盖实际服务集成和迁移，不可用单元测试通过代替。
+
+**正式部署：** 请使用 [中文部署指南](DEPLOYMENT.zh-CN.md)、
+[英文主版](DEPLOYMENT.md)及
+[运维文档站](https://soulauth.trantorlabs.sg/)。
+生产环境必须持久化签名/MFA/审计密钥、设置独立实例 ID，
+并正确配置 TLS 和数据库权限。下文原有理论、架构图、API
+及双语研究说明全部保留。
+
+---
+
 **面向 Human 与 AIActor 的 Actor-native 身份基础设施。**
 
 SoulAuth 是由**新加坡 TRANTOR LABS** 构建的开源身份与认证基础设施。它使用 Rust
@@ -205,8 +254,8 @@ Detection、Key Lifecycle 与 Tamper-evident Audit 建立持续保护。
 以下全部是操作性的内容：怎么跑起来、对外暴露什么、怎么测的，以及哪些地方还不完整。
 
 ```text
-axum 0.6 · SurrealDB 3.0 · 72 条路径 / 85 个 operation · 约 2.4 万行
-单元测试 196 项（零外部依赖）· 架构不变式 77 条 · 集成测试 28 组 391 项断言
+axum 0.6 · SurrealDB 3.0 · 73 条路径 / 86 个 operation · 约 2.4 万行
+单元测试 204 项（零外部依赖）· 架构不变式 77 条 · 集成测试 28 组 409 项断言
 ```
 
 ---
@@ -281,11 +330,14 @@ curl -X POST http://localhost:8080/api/auth/login \
 不产生资源的动作返回 `204 No Content`。
 
 ```
-GET /api/auth/me        →  200  {"id":"…","email":"…","is_admin":true}
+GET /api/auth/me        →  200  {"id":"…","email":"…","is_admin":true,"auth_session_ref":"会话 ID"}
 GET /api/rbac/roles     →  200  [{"name":"admin","permissions":[…]}, …]
 POST …/roles/assign     →  204  （无响应体）
 出错                     →  4xx/5xx  {"error":"Invalid credentials"}
 ```
+
+`/api/auth/me` 的 `auth_session_ref` 来自当前已认证的 Bearer 会话。旧令牌没有
+会话 ID 时省略该字段；普通账户响应和登录响应不会自动补造它。
 
 OIDC 那几个端点（`/.well-known/openid-configuration`、`/jwks`、`/token`、
 `/userinfo`、`/authorize`）返回各自规范规定的形状，包括令牌端点的
@@ -294,12 +346,12 @@ OIDC 那几个端点（`/.well-known/openid-configuration`、`/jwks`、`/token`�
 
 ## 接口面
 
-72 条路径、85 个 operation。`contracts/openapi.yaml` 是权威清单，
+73 条路径、86 个 operation。`contracts/openapi.yaml` 是权威清单，
 `tests/conformance.rs::j4` 拿它与路由表双向对账；这里给的是它的形状。
 
 | 前缀 | operation | 覆盖 |
 |---|---:|---|
-| `/api/auth` | 21 | 注册、登录、管理后台登录、登出、全端登出、会话列表、邮箱验证与重发、密码重置、首次设密、MFA（5 个）、两个 provider 的 OAuth 入口与回调 |
+| `/api/auth` | 22 | 注册、登录、管理后台登录、登出、全端登出、会话列表、所出示令牌的自省、邮箱验证与重发、密码重置、首次设密、MFA（5 个）、两个 provider 的 OAuth 入口与回调 |
 | `/api/rbac` | 17 | 角色与权限的增删查、双向授予、自身权限自查 |
 | `/api/oidc` | 12 | 发现文档、JWKS、authorize、token、userinfo、logout，以及客户端管理 API |
 | `/api/actors` | 10 | AI 主体注册、加密钥、吊销密钥、领挑战、认证、自省、停用 / 退役 |
@@ -390,8 +442,8 @@ curl -X POST localhost:8080/api/auth/logout -H "Authorization: Bearer $TOKEN"
 两层，分工不同，谁也替代不了谁。
 
 ```bash
-cargo test              # 单元测试 196 项，零外部依赖
-cargo build && ./tests/integration.sh   # 28 组 391 项断言
+cargo test              # 单元测试 204 项，零外部依赖
+cargo build && ./tests/integration.sh   # 28 组 409 项断言
 ```
 
 **单元测试**管纯逻辑与一致性不变量：权限名与种子数据是否对得上、端点路径
@@ -532,11 +584,21 @@ SoulAuth 由 **TRANTOR LABS｜Singapore** 构建。TRANTOR LABS 关注的不是�
 请同时给出 tag 与 commit，不要只给仓库地址 —— `main` 会往前走，一个解析到「当前状态」
 的引用日后无法核对。
 
-> SoulAuth v0.1.0, TRANTOR LABS, 2026. https://github.com/TrantorLabs/SoulAuth
+要引用的是两件不同的东西，钉在不同的版本上：
 
-[CITATION.cff](CITATION.cff) 是同一份元数据的机器可读形式，GitHub 会通过
-*Cite this repository* 按钮把它转成 BibTeX。每个 Release 都记录它构建自哪个 commit，
-以及归档文件的校验和。
+- **你实际使用的软件。** 引用你真正跑的那个 release。当前是 **v0.4.1**；
+  [CITATION.cff](CITATION.cff) 始终描述当前 release，GitHub 会通过 *Cite this
+  repository* 按钮把它转成 BibTeX。
+
+  > SoulAuth v0.4.1, TRANTOR LABS, 2026. https://github.com/TrantorLabs/SoulAuth/tree/v0.4.1
+
+- **SoulAuth 论文（V1.0）的证据基线。** 论文的测量与主张针对的是 **v0.1.0**，commit
+  `aaad1abc52c8ab53c2a911f92e2698df95b0a17b`。这个引用是固定的：之后的 release 不改变
+  论文评价过的那份实现。
+
+  > SoulAuth v0.1.0, TRANTOR LABS, 2026. https://github.com/TrantorLabs/SoulAuth/tree/v0.1.0
+
+每个 Release 都记录它构建自哪个 commit，以及归档文件的校验和。
 
 ---
 

@@ -1,10 +1,10 @@
 [package]
 name = "soulauth"
-version = "0.2.0"
+version = "0.4.1"
 edition = "2021"
 # 整套闸门实际验过的版本，同时也是 rust-toolchain.toml 钉的那个。
 # 写在这里是为了让用更老工具链的人拿到一句明确的错误，而不是一堆解析失败。
-rust-version = "1.91.1"
+rust-version = "1.95.0"
 description = "An authentication service in Rust: accounts, credentials, sessions, and an OpenID Connect provider."
 repository = "https://github.com/TrantorLabs/SoulAuth"
 license = "Apache-2.0"
@@ -22,8 +22,8 @@ tokio = { version = "1.28", features = ["full"] }
 # 数据库
 reqwest = { version = "0.13", features = ["json"] }
 base64 = "0.21"
-surrealdb = { version = "3.0.0", features = ["protocol-http"] }
-surrealdb-types = "3.0.0"
+surrealdb = { version = "3.3.5", features = ["protocol-ws"] }
+surrealdb-types = "3.3.5"
 
 # 认证相关
 jsonwebtoken = "8.3"
@@ -44,7 +44,7 @@ ed25519-dalek = "2.2"
 
 # 序列化/反序列化
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 # 错误处理
 thiserror = "1.0"
@@ -77,7 +77,7 @@ serde_urlencoded = "0.7"
 # 0.11 的默认 features 已覆盖所需（builder / smtp-transport / native-tls / pool / hostname）。
 # 从 0.10 升上来同时带走 RUSTSEC-2026-0141（该公告只影响 boring-tls 后端，本项目未启用，
 # 但 0.10 已不再收修复）。
-lettre = "0.11"
+lettre = "0.11.26"
 
 [dev-dependencies]
 tokio-test = "0.4"

@@ -145,6 +145,8 @@ DEFINE FIELD IF NOT EXISTS verification_state ON identity_binding TYPE string DE
     ASSERT $value IN ['verified', 'pending', 'revoked'];
 DEFINE FIELD IF NOT EXISTS bound_at ON identity_binding TYPE number;
 DEFINE FIELD IF NOT EXISTS revoked_at ON identity_binding TYPE option<number>;
+-- Provenance of a Node-verified canonical Soul belongs to the binding.
+DEFINE FIELD IF NOT EXISTS canonical_source ON identity_binding TYPE option<object> FLEXIBLE;
 
 -- (provider, provider_subject) 必须联合唯一。
 --
@@ -262,8 +264,14 @@ DEFINE FIELD IF NOT EXISTS ip_address ON session TYPE string;
 -- 凭证无法精确影响由它建立的会话，而 OIDC 的 `auth_time` 只能去拿
 -- `user.last_login_at` —— 一个会被后来的登录覆盖的字段。
 DEFINE FIELD IF NOT EXISTS credential_kind ON session TYPE option<string>;
+-- 稳定引用；撤销传播按它找。label 只是展示，没有唯一性，不得作为撤销键。
+DEFINE FIELD IF NOT EXISTS credential_ref ON session TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS credential_label ON session TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS authenticated_at ON session TYPE option<number>;
+-- 认证事实的完整方法集合与凭证引用列表。`credential_kind` / `credential_ref`
+-- 只记首项，是投影；`/api/auth/introspect` 交给依赖方的是这两列。
+DEFINE FIELD IF NOT EXISTS methods ON session TYPE option<array<string>>;
+DEFINE FIELD IF NOT EXISTS credential_refs ON session TYPE option<array<string>>;
 DEFINE INDEX IF NOT EXISTS session_token_hash_idx ON session COLUMNS token_hash UNIQUE;
 
 -- 密码重置令牌表

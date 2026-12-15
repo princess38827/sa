@@ -3,16 +3,15 @@ use surrealdb::types::RecordId as Thing;
 
 use crate::{
     error::{AuthError, Result},
-    models::{actor_identity::ActorIdentity, subject::SubjectType, user::User},
+    models::{
+        actor_identity::{ActorIdentity, ActorKind},
+        session::Session,
+        subject::SubjectType,
+        user::User,
+    },
     services::{auth_cache::AuthCache, database::Database},
 };
-use axum::{
-    async_trait,
-    extract::{FromRequestParts, TypedHeader},
-    headers::{authorization::Bearer, Authorization},
-    http::request::Parts,
-    RequestPartsExt,
-};
+use axum::{async_trait, extract::FromRequestParts, http::request::Parts};
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -173,9 +172,8 @@ fn bearer_token(parts: &Parts) -> Option<String> {
 }
 
 /// 剥掉 `Bearer ` 前缀。**大小写不敏感**：RFC 7235 规定认证方案名不区分大小写，
-/// 而 `Claims` 提取器走的 `TypedHeader` 本来就是不敏感的。这里如果只认
-/// `"Bearer "`，同一个 `authorization: bearer xxx` 会在走 `AuthedUser` 的路由上
-/// 401、在走 `Claims` 的路由上通过——同一个客户端有一半接口能用。
+/// `Claims`、`AuthedUser` 与 `AuthedActor` 共用同一解析，避免同一客户端在
+/// 不同提取器上得到不同认证结果。
 pub fn strip_bearer_scheme(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("Bearer").then_some(token)
@@ -197,13 +195,9 @@ where
     type Rejection = AuthError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self> {
-        let TypedHeader(Authorization(bearer)) = parts
-            .extract::<TypedHeader<Authorization<Bearer>>>()
-            .await
-            .map_err(|_| AuthError::InvalidToken)?;
-
+        let token = bearer_token(parts).ok_or(AuthError::InvalidToken)?;
         let db = db_from_parts(parts)?;
-        decode_and_verify_token(&db, bearer.token()).await
+        decode_and_verify_token(&db, &token).await
     }
 }
 
@@ -346,6 +340,61 @@ where
         }
 
         Ok(AuthedActor(actor))
+    }
+}
+
+/// 出示令牌的那个会话本身 —— 不分主体类型。
+///
+/// [`AuthedUser`] 与 [`AuthedActor`] 各只认一种主体，因为业务端点必须在签名上
+/// 说明「给谁用」。这个提取器只服务于**描述持有者自己**的端点（自省）：
+/// 人类会话与 AIActor 会话都能通过，但各自仍走同一道闸门 —— 人类经
+/// `authenticable_actor(Human)` 连账户扩展一起校验，AIActor 经
+/// `authenticable_actor(AiActor)`。会话行按令牌指纹取回：认证事实
+/// （方法集合、凭证引用、认证时刻）就在那一行上，令牌本身不携带。
+pub struct AuthedSession {
+    pub actor: ActorIdentity,
+    pub session: Session,
+}
+
+#[async_trait]
+impl<S> FromRequestParts<S> for AuthedSession
+where
+    S: Send + Sync,
+{
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let token = bearer_token(parts).ok_or(AuthError::InvalidToken)?;
+        let claims = Claims::from_request_parts(parts, state).await?;
+        let db = db_from_parts(parts)?;
+
+        let kind = if matches!(claims.subject_type, Some(SubjectType::Agent)) {
+            ActorKind::AiActor
+        } else {
+            ActorKind::Human
+        };
+        let gate = crate::services::identity::IdentityService::new(db.clone())
+            .authenticable_actor(&claims.sub, kind)
+            .await?;
+        if kind == ActorKind::Human {
+            // 账户扩展自己的状态（Inactive / Deleted）是附加条件，与 `AuthedUser` 一致。
+            let user = load_user_from_actor(&db, &gate.actor_ref()?).await?;
+            ensure_account_usable(&user)?;
+        }
+
+        let sessions: Vec<Session> = db
+            .query_take0_vec(
+                "session_of_bearer",
+                "SELECT * FROM session WHERE token_hash = $session_token_hash LIMIT 1",
+                json!({ "session_token_hash": crate::utils::crypto::hash_bearer(&token) }),
+            )
+            .await?;
+        let session = sessions.into_iter().next().ok_or(AuthError::InvalidToken)?;
+
+        Ok(AuthedSession {
+            actor: gate.actor,
+            session,
+        })
     }
 }
 
